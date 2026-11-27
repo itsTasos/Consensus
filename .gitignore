@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.consensus/
+.contextmesh/
+*.sqlite*
+playwright-report/
+test-results/

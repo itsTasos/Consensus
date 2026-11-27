@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": "packages", "outDir": "dist", "declaration": true },
+  "include": ["packages/**/*.ts"],
+  "exclude": ["packages/dashboard"]
+}

@@ -1,0 +1,35 @@
+services:
+  database:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: contextmesh
+      POSTGRES_USER: contextmesh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a hexadecimal Postgres password}
+    volumes:
+      - contextmesh-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U contextmesh -d contextmesh"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+  consensus:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://contextmesh:${POSTGRES_PASSWORD}@database:5432/contextmesh
+      CONSENSUS_HOST: 0.0.0.0
+      CONSENSUS_PUBLIC_ORIGIN: ${CONSENSUS_PUBLIC_ORIGIN:?set the external HTTPS origin}
+      CONSENSUS_PROVISION_KEY: ${CONSENSUS_PROVISION_KEY:?set a long provisioning key}
+    depends_on:
+      database:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:7319:7319"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7319/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+volumes:
+  contextmesh-pg:

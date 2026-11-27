@@ -1,0 +1,46 @@
+{
+  "name": "consensus",
+  "version": "0.1.0",
+  "description": "Project context synchronization for coding agents",
+  "type": "module",
+  "engines": { "node": ">=22.11" },
+  "bin": { "consensus": "bin/consensus.cjs" },
+  "files": ["bin", "dist", "README.md", "BENCHMARK.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && vite build",
+    "check": "tsc --noEmit",
+    "start": "node bin/consensus.cjs serve",
+    "test": "npm run build && node --experimental-sqlite --test tests/*.test.mjs",
+    "test:browser": "node --experimental-sqlite --test tests/dashboard.browser.mjs",
+    "demo": "node --experimental-sqlite scripts/demo.mjs",
+    "benchmark": "node --experimental-sqlite scripts/benchmark.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.3.14",
+    "@fastify/rate-limit": "^10.3.0",
+    "@fastify/websocket": "^11.2.0",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "cytoscape": "^3.33.1",
+    "fastify": "^5.7.0",
+    "lucide-react": "^0.577.0",
+    "pg": "^8.16.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "0.24.7",
+    "ws": "^8.18.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.0",
+    "@types/node": "^22.19.0",
+    "@types/pg": "^8.15.6",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/ws": "^8.18.1",
+    "js-tiktoken": "^1.0.21",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.0"
+  }
+}
