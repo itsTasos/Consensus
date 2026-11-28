@@ -8,6 +8,7 @@ RUN npm run build
 
 FROM node:22-bookworm-slim
 WORKDIR /app
+LABEL org.opencontainers.image.source="https://github.com/itsTasos/Consensus"
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

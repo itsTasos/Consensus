@@ -1,0 +1,19 @@
+[Unit]
+Description=Back up the Consensus PostgreSQL database
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=consensus-backup
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/consensus/backup.env
+LoadCredential=pgpass:/etc/consensus/pgpass
+Environment=PGPASSFILE=%d/pgpass
+ExecStart=/usr/bin/node /opt/consensus/scripts/database.mjs backup /var/lib/consensus-backup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

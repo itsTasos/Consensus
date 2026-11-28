@@ -1,0 +1,129 @@
+name: Verify and release
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  clients:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: Install and check the packaged CLI
+        shell: bash
+        run: |
+          archive=$(npm pack --ignore-scripts --silent)
+          npm install --prefix "$RUNNER_TEMP/consensus-cli" --no-audit --no-fund "$PWD/$archive"
+          node "$RUNNER_TEMP/consensus-cli/node_modules/consensus/bin/consensus.cjs" --version
+
+  postgres-and-deployment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CONSENSUS_TEST_DATABASE: postgresql://postgres:consensus-ci@127.0.0.1:5432/consensus_test
+      CONSENSUS_TEST_RESTORE: '1'
+      CONSENSUS_PROVISION_KEY: staging-ci-provision-key-only
+      CONSENSUS_SMOKE_URL: https://localhost:7443
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: consensus-ci
+          POSTGRES_DB: consensus_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U postgres -d consensus_test"
+          --health-interval=5s --health-timeout=3s --health-retries=15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/consensus-pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17
+          echo '/usr/lib/postgresql/17/bin' >> "$GITHUB_PATH"
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - name: Build and smoke-test the production image behind HTTPS
+        run: |
+          docker compose --env-file .env.production.example -f compose.production.yaml config --quiet
+          docker build --tag consensus:verified .
+          docker run -d --name consensus-app --network host --read-only --tmpfs /tmp \
+            -e DATABASE_URL="$CONSENSUS_TEST_DATABASE" -e CONSENSUS_PUBLIC_ORIGIN="$CONSENSUS_SMOKE_URL" \
+            -e CONSENSUS_PROVISION_KEY -e CONSENSUS_HOST=0.0.0.0 consensus:verified
+          docker run -d --name consensus-proxy --network host \
+            -e CONSENSUS_DOMAIN=localhost:7443 -e CONSENSUS_UPSTREAM=127.0.0.1:7319 \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine
+          for attempt in {1..30}; do
+            if docker cp consensus-proxy:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/consensus-ca.crt" 2>/dev/null &&
+               curl --fail --silent --cacert "$RUNNER_TEMP/consensus-ca.crt" "$CONSENSUS_SMOKE_URL/ready"; then break; fi
+            sleep 1
+          done
+          NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/consensus-ca.crt" node scripts/verify-deployment.mjs
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          docker logs consensus-app || true
+          docker logs consensus-proxy || true
+      - name: Export the verified release candidate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          mkdir -p release
+          npm pack --ignore-scripts --pack-destination release
+          docker save consensus:verified | gzip > release/consensus-image.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: verified-release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [clients, postgres-and-deployment]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: release
+      - name: Publish the verified image and CLI archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker load --input release/consensus-image.tar.gz
+          docker tag consensus:verified "$image"
+          docker push "$image"
+          gh release create "$GITHUB_REF_NAME" release/consensus-*.tgz --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease

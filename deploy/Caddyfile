@@ -1,0 +1,12 @@
+{$CONSENSUS_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	respond /metrics 404
+	reverse_proxy {$CONSENSUS_UPSTREAM:consensus:7319} {
+		health_uri /ready
+		health_interval 5s
+		health_timeout 3s
+	}
+}

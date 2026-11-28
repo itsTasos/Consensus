@@ -1,0 +1,57 @@
+name: consensus-production
+
+services:
+  consensus:
+    image: ${CONSENSUS_IMAGE:?set a published release tag or image digest}
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      CONSENSUS_PROVISION_KEY_FILE: /run/secrets/provision_key
+      CONSENSUS_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      CONSENSUS_HOST: 0.0.0.0
+      CONSENSUS_PUBLIC_ORIGIN: https://${CONSENSUS_DOMAIN:?set the production hostname}
+    secrets: [database_url, provision_key, metrics_token]
+    ports:
+      - "127.0.0.1:7319:7319"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7319/ready',{signal:AbortSignal.timeout(2500)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      CONSENSUS_DOMAIN: ${CONSENSUS_DOMAIN:?set the production hostname}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      consensus:
+        condition: service_healthy
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+
+secrets:
+  database_url:
+    file: ${CONSENSUS_SECRET_DIR:-./secrets}/database_url
+  provision_key:
+    file: ${CONSENSUS_SECRET_DIR:-./secrets}/provision_key
+  metrics_token:
+    file: ${CONSENSUS_SECRET_DIR:-./secrets}/metrics_token
+
+volumes:
+  caddy_data:
+  caddy_config:

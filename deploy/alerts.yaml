@@ -1,0 +1,24 @@
+groups:
+  - name: consensus
+    rules:
+      - alert: ConsensusNotReady
+        expr: probe_success{job="consensus-readiness"} == 0
+        for: 2m
+        annotations:
+          summary: Consensus cannot serve requests
+          description: Check the application and PostgreSQL readiness logs.
+      - alert: ConsensusHighServerErrorRate
+        expr: |
+          (
+            sum by (instance) (rate(consensus_http_requests_total{status="5xx"}[10m]))
+            / sum by (instance) (rate(consensus_http_requests_total[10m]))
+          ) > 0.01
+          and sum by (instance) (rate(consensus_http_requests_total[10m])) > 0.2
+        for: 10m
+        annotations:
+          summary: More than 1% of Consensus requests returned a server error
+      - alert: ConsensusSlowContext
+        expr: histogram_quantile(0.95, sum by (le, instance) (rate(consensus_context_duration_seconds_bucket[10m]))) > 1
+        for: 10m
+        annotations:
+          summary: Consensus context p95 exceeds one second
