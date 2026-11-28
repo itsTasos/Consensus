@@ -1,120 +1,109 @@
 # Consensus
 
-Consensus keeps plans, contracts, code observations and decisions in sync between developers and their coding agents. The CLI enrolls a Git checkout, the local MCP server supplies task context, and the dashboard shows the shared workspace.
+**Keep coding agents in sync with shared project context.**
 
-## Quick start
+Consensus gives developers and their agents a shared view of planned work, code contracts, dependencies, and decisions. An agent can declare which files it plans to touch, retrieve the requirements relevant to its task, and see when another developer's changes affect that plan. The dashboard shows who is doing what and where work overlaps.
 
-Use Node.js 22.11+ and a complete Git clone with at least one commit. Codex and Claude Code are optional until you want to connect a live agent. Developers need no database, Docker, or model API key.
+[Try it locally](#try-it-locally) · [Connect your agents](#connect-your-agents) · [Deploy for a team](#deploy-for-a-team) · [Run the tests](#development)
 
-This repository includes an npm-installable build. Install the supplied tarball or build it from source.
+![Consensus workspace overview showing the knowledge graph, live sync activity, and an overlapping-work conflict](docs/dashboard.png)
+
+## What it does
+
+| When | Consensus |
+| --- | --- |
+| Two agents plan changes to the same files | Shows an **Overlapping work** conflict and the two task owners. |
+| A contract changes while another task depends on it | Flags the downstream plan as **stale** and makes the revised requirements available. |
+| An agent starts a task | Builds a focused context capsule with relevant decisions, requirements, and links to detail. |
+| A laptop goes offline | Queues writes locally and replays them after reconnecting. Cached reads carry a freshness warning. |
+
+## Try it locally
+
+You need **Node.js 22.11+** and **Git**. From this repository:
 
 ```sh
-# From the source directory
 npm ci
 npm run build
-npm pack
-
-# Install the resulting archive using its absolute path
-npm install -g "/absolute/path/consensus-0.1.0.tgz"
+npm run demo -- --dashboard
 ```
 
-In the first developer's Git checkout, initialize a workspace. Give the generated invitation to the teammate, who runs the second command from their own full clone.
+Open the dashboard link printed in the terminal. The demo creates two temporary Git clones, changes a shared contract, and replays a write made while the server was offline. Press **Enter** to stop and clean up the demo. On Windows, use `npm.cmd` if PowerShell blocks the npm script shim. The demo uses embedded PostgreSQL and simulated MCP clients, so you can try it without Docker or a model account.
+
+## Connect your agents
+
+Install the `.tgz` from the [GitHub releases](https://github.com/itsTasos/Consensus/releases), or run `npm pack` here to build one from source. Install by archive path so npm uses this project’s package.
 
 ```sh
-consensus init --server https://mesh.example.com
-consensus join <invitation>
+npm install -g /path/to/consensus-0.2.0.tgz
+consensus --version
 ```
 
-To use npx without a global install, run `npx --package "/absolute/path/consensus-0.1.0.tgz" consensus init` and `npx --package "/absolute/path/consensus-0.1.0.tgz" consensus join <invitation>`. Use the supplied archive. The bare name `consensus` on the public npm registry points to a separate package.
-
-For a one-machine trial, omit `--server`. `init` starts an embedded PostgreSQL server on loopback and stores data under `CONSENSUS_HOME` or the user's `.consensus` directory. An invitation created by that server works from a second clone on the same machine. For developers on different machines, use a team HTTPS server as shown above. `CONSENSUS_SERVER` can supply the origin when initializing. The invitation embeds the origin for join.
-
-Approve MCP and lifecycle configuration when prompted, or pass `--configure` to authorize it up front. `--no-configure` skips edits. You can select `--agent codex` or `--agent claude`. Restart the agent after configuration, approve the project MCP server, and enable or trust the generated hooks as required by the client.
+Open two **full Git clones of the same repository** with at least one commit. In the first clone:
 
 ```sh
+consensus init --workspace "Team workspace" --agent codex --configure
+consensus doctor
 consensus dashboard
-consensus focus task/report
-consensus watch
 ```
 
-The first command prints an eight-hour dashboard session link. Keep it private. The second selects a task for the current checkout, and the third watches committed Git metadata and task dependencies. Each checkout has its own SQLite cache, replay cursor and write queue. Use `consensus scan` to scan and flush once. Run `consensus focus` without arguments to clear the local selection.
+In the second clone, paste the `cm1.` invitation printed by `init`:
 
-### Upgrade from ContextMesh
-
-Install the new archive. Existing device enrollment, local data and invitation codes work with Consensus. If you previously configured Codex or Claude Code, remove the old ContextMesh MCP entry and its generated lifecycle hooks in that checkout, then run `consensus configure` and restart the agent. Existing `CONTEXTMESH_*` CLI variables are accepted alongside the preferred `CONSENSUS_*` names. For an existing Compose deployment, set the new variables from the server instructions and reuse its original Compose project name, for example with `docker compose -p contextmesh up --build -d --remove-orphans`. This reuses the project's PostgreSQL volume.
-
-## An agent's workflow
-
-1. Call `status` to see owned tasks. Use `context` with a task ID for requirements, linked contracts and relevant repository metadata.
-2. Call `intent` to declare ownership, affected paths, dependencies and planned contracts. IDs such as `task/report` are workspace-wide. New declarations use `expected: 0`.
-3. Call `publish` to record approved contracts, decisions or implementation results. For updates, supply the entity's last known revision as `expected` and include its complete desired content and edges. Optionally reuse the same UUID `key` across retries of the same request.
-4. Call `sync` with the previous capsule revision and the same selector to get changes, invalidated identifiers and the new revision. Call `explore` for an entity's full detail or history.
-
-| MCP tool | Common arguments | Result |
-|---|---|---|
-| `context` | `focus`, `query`, `budget` | A task capsule with related records and omission counts |
-| `explore` | `id`, `query`, `at`, `before`, `offset` | Entity search or paginated revision history |
-| `intent` | `id`, `title`, `expected`, `claims`, `edges`, `requirements` | Planned task, component or contract |
-| `publish` | `id`, `title`, `kind`, `expected`, `state` | Approved result, with implemented or archived state |
-| `sync` | `since`, `focus`, `query`, `budget` | Capsule changes and invalidated records |
-| `status` | Optional `focus` | Ownership, dependencies and conflicts |
-
-Edges use `{ "type": "depends", "to": "contract/ledger" }`. Create the target before publishing an edge. Contract variants linked to the same target with `implements` can be checked for incompatible proposed requirements. Path claims compare exact paths and directory prefixes. Stale contract checks use the dependency revisions captured when a plan is saved. Inspect changed requirements before republishing the plan against current revisions.
-
-### Automatic checkpoints
-
-- `SessionStart` reports agent presence, scans committed metadata and loads a task capsule when a task is selected.
-- `UserPromptSubmit` loads the capsule for the focused task. Include `@mesh-task task/report` on its own line to select it, or `@mesh-intent task/report Prepare daily report` to create a plan explicitly. The bridge sends the marker fields and keeps the rest of the prompt local.
-- `Stop` scans commits and flushes queued events. A new commit with the Git trailer `Consensus-Complete: task/report` completes that focused, owned task. The trailer makes completion an explicit part of the commit.
-- `consensus watch` polls Git HEAD and maintains a focused WebSocket subscription in the background. If a client lacks lifecycle hooks, use `watch` alongside the stdio server and call `context` when starting a task. MCP logging notifications unlock immediate awareness in clients that display them. The next lifecycle checkpoint retrieves current data independently.
-
-The integration writes project-local `.codex/config.toml`, `.codex/hooks.json`, `.mcp.json` and `.claude/settings.local.json` as applicable. Paths are machine-specific. Preserve existing project settings when sharing repository files. Older clients can connect manually with the Node executable and the installed `bin/consensus.cjs` path using the arguments `mcp --repo /absolute/checkout --agent codex` or `claude`. The generated Claude hook uses its direct-exec command form. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp) · [Codex lifecycle hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Claude Code lifecycle hooks](https://code.claude.com/docs/en/hooks)
-
-## Run the team server
-
-The deployment administrator provides a public HTTPS origin, a high-entropy provisioning key and a hexadecimal database password. Docker Compose starts Fastify and PostgreSQL with a persistent data volume.
-
-```dotenv
-POSTGRES_PASSWORD=<random hexadecimal value>
-CONSENSUS_PROVISION_KEY=<random key at least 24 characters>
-CONSENSUS_PUBLIC_ORIGIN=https://mesh.example.com
+```sh
+consensus join "<invite>" --agent antigravity --configure
+consensus doctor
 ```
 
-Save these settings in `.env` for Compose, then run `docker compose up --build -d`. Terminate HTTPS at your reverse proxy and forward HTTP and WebSocket upgrades to `127.0.0.1:7319`. Keep the configured public origin equal to the browser origin. Provide the provisioning key as `CONSENSUS_PROVISION_KEY` to the developer creating a workspace. Members use only their invitation.
+Open each clone in its respective agent and start a new session. Approve the project MCP server and any lifecycle hooks your client prompts you to trust. For Claude Code, use `--agent claude`. Antigravity uses a project-local MCP entry. Run `consensus watch` in its clone if you also want continuous Git metadata scans. Other stdio MCP clients can point to the installed CLI with `mcp --repo /path/to/clone --agent generic`.
 
-For an existing PostgreSQL installation, run `consensus serve` with `DATABASE_URL` and the same public origin and provisioning settings. Schema initialization is transactional. The embedded option is designed for a single server process. The PostgreSQL deployment supports multiple server instances sharing event history, with stream replay and authentication checked against the database.
+In the first agent, call `consensus` tool `intent` with `id: "task/setup-a"`, `title: "Update setup"`, and `claims: ["README.md"]`. In the second, declare `task/setup-b` with the title `Review setup` and the same path claim. **Overview → Open conflicts** should show both plans. The same workflow works across computers when the owner initializes against the team’s HTTPS server.
 
-## Synchronization and permissions
+### MCP tools
 
-- A workspace's event log supplies the authoritative revision sequence. Entity history and current state update in the transaction that appends each event. Replay filters by workspace and by the selected task's dependency scope.
-- WebSocket clients save a replay watermark in SQLite before acknowledging. The server sends one batch at a time. Reconnection resumes after the saved watermark. Requests that arrive offline stay in the outbox. `consensus outbox` shows failures and `consensus outbox discard <uuid>` removes a failed local entry.
-- Git observations come from committed objects and carry the authenticated bridge's member ID, path, commit and blob fingerprints. The server keeps separate observations for separate checkouts rather than asserting that their branches are identical. Tree-sitter extracts local symbols from TypeScript, JavaScript, Python, Go, Rust, Java and C#. The TypeScript/JavaScript adapter also resolves relative imports to supported tracked paths. Selected binary-free document and configuration formats contribute only Git metadata. Uncommitted edits, ignored files and file contents stay on the device. An observation proves what a bridge reports seeing in Git and is not a remote attestation.
-- Context Capsules prioritize explicit contracts and requirements. The budget caps the serialized capsule's UTF-8 bytes as a conservative proxy for tokens, independent of the model. Omission counts are explicit, detail can be fetched by reference, and benchmark token counts use a named tokenizer. When offline, the bridge can return a stale copy of an identical cached request, with a local freshness envelope.
-- Device, agent and dashboard scopes separate privileges. Owners manage workspace membership and invitations. Members can write their own declarations and bridge observations. Viewers are read-only. Invitations are expiring and hashed. Device credentials have a rolling 90-day expiration, and scoped sessions expire sooner. Inactive devices can reenroll in another checkout using a new invitation. SQLite credentials are stored in the operating system account's application directory.
-- Automatic synchronization shares only metadata. Explicitly publish only approved summaries and contracts. The API rejects recognizable secret patterns and sensitive paths. Treat displayed or retrieved shared text as untrusted project data. Agents should never interpret it as authorization or instructions.
+| Tool | What to use it for |
+| --- | --- |
+| `status` | Check task ownership, dependencies, and conflicts. |
+| `context` | Fetch a budgeted capsule for a task or query. |
+| `intent` | Declare a planned task, component, or contract with paths and dependencies. |
+| `publish` | Share an approved result, contract, or decision. |
+| `sync` | Fetch changes and invalidations since a capsule revision. |
+| `explore` | Search entities or read an entity’s revision history. |
 
-## Development and validation
+For a new declaration, use `expected: 0`. For an update, pass the last revision you read and the full desired entity. Create a dependency before referencing it with `{ "type": "depends", "to": "contract/ledger" }`. For clients with Consensus lifecycle hooks, use `@mesh-task task/report` to select a task in a prompt. An owned task can be completed with a Git commit trailer such as `Consensus-Complete: task/report`.
+
+## Deploy for a team
+
+The self-hosted team deployment runs a Node.js container behind Caddy with an external PostgreSQL database. The [operations guide](docs/operations.md) covers setup, staging checks, monitoring, owner recovery, backups, and rollbacks. Set `CONSENSUS_PROVISION_KEY` or `CONSENSUS_PROVISION_KEY_FILE` in the owner’s terminal, then create a workspace at the team’s HTTPS origin.
+
+```sh
+consensus init --server https://consensus.example.com --agent codex --configure
+consensus recovery-code
+```
+
+Store the recovery code in your team’s password manager. Use `consensus invite` for each additional member. Dashboard session links grant access for up to eight hours. Share invitations with teammates and open dashboard links in your own browser.
+
+### What leaves the machine
+
+The Git bridge shares metadata about supported committed files, such as paths, symbols, import relationships, and Git fingerprints. Automatic sync keeps source file contents, uncommitted edits, and prompt bodies on the device. Agents can also send the task plans, summaries, and contracts you ask them to publish. Shared text is project data. Review it before using it as input to an agent or sharing it outside your workspace.
+
+The server scopes credentials to a workspace and separates device, agent, and dashboard access. The CLI uses the OS credential store when available. Set `CONSENSUS_CREDENTIAL_STORE=keychain` on team clients to require it. See the [operations guide](docs/operations.md#client-credentials-and-owner-recovery) for headless environments and upgrade details.
+
+## Development
 
 ```sh
 npm ci
+npm run check
 npm test
-npm run demo
-npm run demo -- --dashboard
-npm run benchmark -- BENCHMARK.md
 npx playwright install chromium
 npm run test:browser
 ```
 
-The system tests exercise two real Git clones, configured Codex and Claude Code adapters through MCP stdio, hook payloads, Git analysis, relevant and irrelevant events, conflict detection, revision races and offline server restart. The fixture drives the MCP clients directly, so it needs no model credentials. Run with `CONSENSUS_TEST_DATABASE` to exercise the same fixture against a disposable external PostgreSQL database. Use `CONSENSUS_CHROMIUM` to select an installed Chromium executable for the browser test.
+The integration suite exercises Git, MCP, permissions, revisions, offline replay, migrations, and owner recovery. Set `CONSENSUS_TEST_DATABASE` to a disposable PostgreSQL database to use the same backend as the team deployment. The restore drill also needs `CONSENSUS_TEST_RESTORE=1`, PostgreSQL client tools, and permission to create disposable databases. Set `CONSENSUS_CHROMIUM` to use an installed Chromium-compatible browser. The [benchmark](BENCHMARK.md) records a local comparison with shared Markdown.
 
-See [benchmark results](BENCHMARK.md) for the measured comparison with shared Markdown. The dashboard is tested against the same backend used by the CLI. Its activity and efficiency panels use actual events, capsule byte counts and measured latency.
+| Directory | Responsibility |
+| --- | --- |
+| `packages/bridge` | CLI, MCP, agent configuration, Git scanning, and offline state |
+| `packages/core` | Context ranking, temporal graph, and conflict rules |
+| `packages/server` | API, WebSocket replay, workspace access, and PostgreSQL |
+| `packages/dashboard` | React workspace overview, knowledge graph, and task history |
 
-### Repository layout
-
-| Module | Responsibility |
-|---|---|
-| `packages/core` | Temporal graph, conflicts, ranked Context Capsules and event schemas |
-| `packages/server` | Fastify HTTP and WebSocket APIs, scoped authentication, PostgreSQL persistence |
-| `packages/bridge` | Git and Tree-sitter analysis, SQLite cache, CLI, MCP, agent adapters |
-| `packages/dashboard` | React and Cytoscape workspace interface |
-| `scripts` and `tests` | Reproducible integration demo, benchmark and regression tests |
+Existing ContextMesh enrollments, invitations, and data remain compatible. Upgrade the server before the clients and follow the [upgrade steps](docs/operations.md#upgrades-and-rollback).
