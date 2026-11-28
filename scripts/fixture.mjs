@@ -22,7 +22,7 @@ export async function createFixture({ persistent = false, eventInterval = 75 } =
   let app;
   let url;
   const clients = new Set();
-  const env = { ...process.env, CONSENSUS_HOME: join(base, 'clients'), NODE_NO_WARNINGS: '1' };
+  const env = { ...process.env, CONSENSUS_HOME: join(base, 'clients'), CONSENSUS_CREDENTIAL_STORE: 'sqlite', NODE_NO_WARNINGS: '1' };
   const start = async () => {
     app = await createApp({ database, eventInterval });
     url = await app.listen({ host: '127.0.0.1', port: url ? Number(new URL(url).port) : 0 });

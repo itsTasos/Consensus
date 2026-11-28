@@ -90,10 +90,10 @@ function* cursorTraversal(cursor: Parser.TreeCursor) {
   } while (true);
 }
 
-export async function scanRepository(root: string, local: Local) {
+export async function scanRepository(root: string, local: Local, full = false) {
   const last = local.get<string>('gitHead');
   const head = (await git(root, 'rev-parse', 'HEAD')).trim();
-  if (head === last) return { head, changed: 0 };
+  if (!full && head === last) return { head, changed: 0 };
   if (!gitHash.test(head)) throw new Error('Invalid Git revision.');
   const listing = (await git(root, 'ls-tree', '-rlz', head)).split('\0');
   const entries = new Map<string, { blob: string; size: number }>();
@@ -110,7 +110,7 @@ export async function scanRepository(root: string, local: Local) {
   const files = new Map([...entries].map(([path, entry]) => [path, entry.blob]));
   const deltas: Observation[] = [];
   for (const [path, entry] of entries) {
-    if (prior.get(path) === entry.blob) continue;
+    if (!full && prior.get(path) === entry.blob) continue;
     const metadata = entry.size <= 384000 && languages[posix.extname(path).toLowerCase()]
       ? await analyze(path, await git(root, 'cat-file', 'blob', entry.blob), paths) :
       { symbols: [], imports: [] };

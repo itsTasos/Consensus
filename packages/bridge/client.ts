@@ -43,16 +43,21 @@ type Batch = { events: MeshEvent[]; through: number; more: boolean };
 
 export class Bridge {
   private flushInFlight?: ReturnType<Bridge['drain']>;
+  private agentSession?: Promise<{ token: string; expires: number }>;
   constructor(public local: Local, public enrollment: Enrollment, private asAgent?: Agent) {}
   private async credential() {
     if (!this.asAgent) return this.enrollment.token;
-    const local = this.local.get<{ token: string; expires: number }>('agentToken');
-    if (local && local.expires > Date.now()) return local.token;
-    const { token, expiresIn } = await request<{ token: string; expiresIn: number }>(this.enrollment.server, 'session', {
+    const active = this.agentSession;
+    if (active) {
+      const session = await active;
+      if (session.expires > Date.now()) return session.token;
+      if (this.agentSession === active) this.agentSession = undefined;
+    }
+    this.agentSession ??= request<{ token: string; expiresIn: number }>(this.enrollment.server, 'session', {
       token: this.enrollment.token, payload: { scope: 'agent' },
-    });
-    this.local.set('agentToken', { token, expires: Date.now() + (expiresIn - 30) * 1000 });
-    return token;
+    }).then(({ token, expiresIn }) => ({ token, expires: Date.now() + (expiresIn - 30) * 1000 }))
+      .catch(error => { this.agentSession = undefined; throw error; });
+    return (await this.agentSession).token;
   }
   async call<T>(path: string, payload?: unknown) {
     return request<T>(this.enrollment.server, path, { token: await this.credential(), payload });

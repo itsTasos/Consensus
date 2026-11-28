@@ -4,7 +4,7 @@ import { z } from 'zod';
 export const revision = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export const kinds = ['task', 'component', 'file', 'symbol', 'contract', 'decision', 'developer', 'agent'] as const;
 export const states = ['planned', 'implemented', 'archived'] as const;
-export const agents = ['codex', 'claude', 'generic'] as const;
+export const agents = ['codex', 'claude', 'antigravity', 'generic'] as const;
 export const roles = ['owner', 'member', 'viewer'] as const;
 const text = z.string().trim();
 const secret = /-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_|github_pat_|glpat-|sk-(?:proj-|ant-)?|xox[baprs]-)[A-Za-z0-9_-]{12,}|(?:password|secret|api[_-]?key|token)\s*[:=]\s*["']?[A-Za-z0-9/+_=-]{8,}|(?:https?|postgres(?:ql)?):\/\/[^\s/@:]+:[^\s/@]+@/i;
@@ -12,7 +12,7 @@ export const id = z.string().min(1).max(220).regex(/^[\p{L}\p{N}_./:@#-]+$/u)
   .refine(value => !secret.test(value), 'Possible secret in identifier');
 export function safeRepoPath(path: string) {
   return !path.split('/').some(part => !part || part === '..' || part === '.' ||
-    /^(?:\.(?:git|env|ssh|npmrc|netrc|consensus|contextmesh|aws|codex|claude)(?:[.-]|$)|node_modules$|(?:secrets?|credentials?)(?:[.-]|$)|.*\.(?:pem|key|pfx|p12)$)/i.test(part));
+    /^(?:\.(?:git|env|ssh|npmrc|netrc|consensus|contextmesh|aws|codex|claude|agents)(?:[.-]|$)|node_modules$|(?:secrets?|credentials?)(?:[.-]|$)|.*\.(?:pem|key|pfx|p12)$)/i.test(part));
 }
 const safe = (max: number) => text.min(1).max(max).refine(value => !secret.test(value), 'Possible secret in shared text');
 export const repoPath = id.refine(safeRepoPath, 'Unsafe repository path');

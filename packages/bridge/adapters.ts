@@ -1,20 +1,22 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '../core/model.js';
 
-export const supported = ['codex', 'claude'] as const;
+export const supported = ['codex', 'claude', 'antigravity'] as const;
 type Adapter = typeof supported[number];
-const agentBinary: Record<Adapter, string> = { codex: 'codex', claude: 'claude' };
+const agentBinaries: Record<Adapter, string[]> = { codex: ['codex'], claude: ['claude'], antigravity: ['agy', 'antigravity'] };
+const mcpFiles: Record<Adapter, string> = { codex: '.codex/config.toml', claude: '.mcp.json', antigravity: '.agents/mcp_config.json' };
 export function installed(root: string): Adapter[] {
   const windows = process.platform === 'win32';
   const path = process.env.PATH?.split(windows ? ';' : ':') ?? [];
   const suffixes = windows ? ['.exe', '.cmd', '.bat', ''] : [''];
   return supported.filter(agent => {
     const dirs = [...path, join(homedir(), '.local', 'bin'), join(homedir(), '.cargo', 'bin')];
-    return dirs.some(dir => dir && suffixes.some(ext => existsSync(join(dir.replace(/^"|"$/g, ''), agentBinary[agent] + ext)))) ||
-      existsSync(join(root, agent === 'codex' ? '.codex' : '.claude'));
+    if (agent === 'antigravity' && windows && process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, 'Programs', 'Antigravity'));
+    return dirs.some(dir => dir && agentBinaries[agent].some(binary => suffixes.some(ext => existsSync(join(dir.replace(/^"|"$/g, ''), binary + ext))))) ||
+      existsSync(join(root, mcpFiles[agent])) || (agent !== 'antigravity' && existsSync(join(root, agent === 'codex' ? '.codex' : '.claude')));
   });
 }
 const object = (value: unknown): Record<string, unknown> => {
@@ -35,19 +37,55 @@ function write(path: string, value: string) {
   mkdirSync(dirname(path), { recursive: true });
   const temp = path + '.' + randomUUID() + '.tmp';
   writeFileSync(temp, value, { flag: 'wx', mode: 0o600 });
-  renameSync(temp, path);
+  try { renameSync(temp, path); }
+  catch (error) { try { unlinkSync(temp); } catch { /* Preserve the original write error. */ } throw error; }
 }
 const pretty = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 const shellArg = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
+const mcpArgs = (root: string, script: string, agent: Agent) => [script, 'mcp', '--repo', root, '--agent', agent];
+const codexSection = (args: string[]) => '[mcp_servers.consensus]\ncommand = ' + JSON.stringify(process.execPath) + '\nargs = ' + JSON.stringify(args) + '\n';
+
+function matchingEntry(value: unknown, args: string[]) {
+  const entry = object(value);
+  return entry.command === process.execPath && JSON.stringify(entry.args) === JSON.stringify(args);
+}
+
+function jsonConfig(text: string, args: string[], agent: 'claude' | 'antigravity') {
+  const json = text ? object(JSON.parse(text)) : {};
+  const servers = object(json.mcpServers ?? {});
+  const existing = servers.consensus === undefined ? undefined : object(servers.consensus);
+  if (existing && matchingEntry(existing, args)) return text;
+  const legacyArgs = [...args.slice(0, -1), 'generic'];
+  if (existing && !(agent === 'antigravity' && matchingEntry(existing, legacyArgs))) {
+    throw new Error('A different Consensus entry already exists. Review it before replacing it.');
+  }
+  const next = { ...existing, ...(agent === 'claude' ? { type: 'stdio' } : {}), command: process.execPath, args };
+  return pretty({ ...json, mcpServers: { ...servers, consensus: next } });
+}
+
+export function agentConfig(root: string, script: string, agent: Adapter) {
+  const path = join(root, mcpFiles[agent]);
+  const text = reading(path);
+  const args = mcpArgs(root, script, agent);
+  const ready = text && (agent === 'codex'
+    ? text.replaceAll('\r\n', '\n').includes(codexSection(args).trimEnd())
+    : matchingEntry(object(object(JSON.parse(text)).mcpServers ?? {}).consensus ?? {}, args));
+  return { path, ready: Boolean(ready) };
+}
 
 export function configure(root: string, script: string, agent: Adapter) {
   if (extname(process.execPath).toLowerCase() === '.cmd') throw new Error('Configure with a Node executable.');
-  const args = [script, 'mcp', '--repo', root, '--agent', agent];
+  const args = mcpArgs(root, script, agent);
   const command = process.execPath;
-  const hookPath = join(root, agent === 'claude' ? '.claude/settings.local.json' : '.codex/hooks.json');
-  const mcpPath = join(root, agent === 'claude' ? '.mcp.json' : '.codex/config.toml');
-  const hookText = reading(hookPath);
+  const mcpPath = join(root, mcpFiles[agent]);
   const mcpText = reading(mcpPath);
+  if (agent === 'antigravity') {
+    const updated = jsonConfig(mcpText, args, agent);
+    if (updated !== mcpText) write(mcpPath, updated);
+    return [mcpPath];
+  }
+  const hookPath = join(root, agent === 'claude' ? '.claude/settings.local.json' : '.codex/hooks.json');
+  const hookText = reading(hookPath);
   const hookJson = hookText ? object(JSON.parse(hookText)) : {};
   const hooks = object(hookJson.hooks ?? {});
   for (const event of ['SessionStart', 'UserPromptSubmit', 'Stop']) {
@@ -72,16 +110,13 @@ export function configure(root: string, script: string, agent: Adapter) {
   }
   let mcpContent: string;
   if (agent === 'claude') {
-    const json = mcpText ? object(JSON.parse(mcpText)) : {};
-    const servers = object(json.mcpServers ?? {});
-    const next = { type: 'stdio', command, args };
-    if (servers.consensus && JSON.stringify(servers.consensus) !== JSON.stringify(next)) throw new Error('A different Claude Consensus entry already exists.');
-    mcpContent = pretty({ ...json, mcpServers: { ...servers, consensus: next } });
+    mcpContent = jsonConfig(mcpText, args, agent);
   } else {
-    const section = '[mcp_servers.consensus]\ncommand = ' + JSON.stringify(command) + '\nargs = ' + JSON.stringify(args) + '\n';
+    const section = codexSection(args);
+    const alreadyConfigured = mcpText.replaceAll('\r\n', '\n').includes(section.trimEnd());
     if (/\[\s*mcp_servers\.(?:consensus|"consensus"|'consensus')\s*\]|^\s*mcp_servers\.consensus\s*=/m.test(mcpText) &&
-        !mcpText.includes(section)) throw new Error('A different Codex Consensus entry already exists.');
-    mcpContent = mcpText.includes(section) ? mcpText : (mcpText.trimEnd() ? mcpText.trimEnd() + '\n\n' : '') + section;
+        !alreadyConfigured) throw new Error('A different Codex Consensus entry already exists.');
+    mcpContent = alreadyConfigured ? mcpText : (mcpText.trimEnd() ? mcpText.trimEnd() + '\n\n' : '') + section;
   }
   if (mcpText !== mcpContent) write(mcpPath, mcpContent);
   const finalHooks = pretty({ ...hookJson, hooks });
@@ -91,6 +126,6 @@ export function configure(root: string, script: string, agent: Adapter) {
 
 export function usingAgent(value: string | undefined): Agent | undefined {
   if (!value) return;
-  if (value === 'codex' || value === 'claude' || value === 'generic') return value;
-  throw new Error('Choose codex, claude or generic for --agent.');
+  if (value === 'codex' || value === 'claude' || value === 'antigravity' || value === 'generic') return value;
+  throw new Error('Choose codex, claude, antigravity or generic for --agent.');
 }

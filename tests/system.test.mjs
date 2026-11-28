@@ -70,6 +70,8 @@ test('two independent agent adapters coordinate work and recover persistent even
   assert.ok(repository.entities.some(item => item.path === 'src/ledger.ts' && item.commit && item.source === 'git'));
   assert.ok((await codex.call('explore', { query: 'report' })).entities.some(item => item.kind === 'symbol'));
   assert.equal((await codex.call('explore', { query: '.env' })).entities.length, 0);
+  assert.equal(JSON.parse(await cli(alice, 'scan')).changed, 0);
+  assert.ok(JSON.parse(await cli(alice, 'scan', '--full')).changed > 0);
 
   const cached = await claude.call('context', { focus: [input.id], budget: 2400 });
   await fixture.stop();

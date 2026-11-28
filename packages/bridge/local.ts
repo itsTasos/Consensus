@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,17 +15,26 @@ export function localHome() {
   return !existsSync(current) && existsSync(previous) ? previous : current;
 }
 export type Enrollment = Credential & { server: string; agent: Agent };
+type StoredEnrollment = Omit<Enrollment, 'token'> & { token?: string; keychain?: string; storage?: 'sqlite' };
 type Pending = { key: string; body: string; failure: string | null };
 type Cached = { data: unknown; at: string; generation: number };
+const require = createRequire(import.meta.url);
+
+function secretEntry(reference: string): { setPassword(value: string): void; getPassword(): string | null; deletePassword(): boolean } {
+  const { Entry } = require('@napi-rs/keyring');
+  // Linux's kernel keyring fallback can be session-local. Persist in Secret Service.
+  return new Entry('Consensus', reference, process.platform === 'linux' ? { linux: { store: 'secret-service' } } : undefined);
+}
 
 export class Local {
   private db: DatabaseSync;
+  private preferred?: 'sqlite' | 'keychain';
   constructor(root: string) {
     const directory = join(localHome(), 'repositories', hash(process.platform === 'win32' ?
       root.toLowerCase() : root).slice(0, 32));
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(directory, 'mesh.sqlite'));
-    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;" +
+    this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;" +
       'CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);' +
       'CREATE TABLE IF NOT EXISTS outbox(key TEXT UNIQUE,body TEXT NOT NULL,failure TEXT);' +
       'CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,blob TEXT NOT NULL);' +
@@ -37,7 +48,81 @@ export class Local {
   set(key: string, value: unknown) {
     this.db.prepare('INSERT INTO kv VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value));
   }
-  identity() { return this.get<Enrollment>('identity'); }
+  enrollment() {
+    const stored = this.get<StoredEnrollment>('identity');
+    if (!stored) return;
+    const { token, keychain, storage, ...details } = stored;
+    return { ...details, credentialStorage: keychain ? 'keychain' as const : 'sqlite' as const };
+  }
+  prepareCredentialStorage() {
+    if (this.preferred) return this.preferred;
+    const preference = setting('CREDENTIAL_STORE') ?? 'auto';
+    if (!['auto', 'keychain', 'sqlite'].includes(preference)) throw new Error('Set CONSENSUS_CREDENTIAL_STORE to auto, keychain or sqlite.');
+    if (preference === 'sqlite') return this.preferred = 'sqlite';
+    try {
+      const nonce = randomUUID();
+      const entry = secretEntry('probe-' + nonce);
+      try {
+        entry.setPassword(nonce);
+        if (entry.getPassword() !== nonce) throw new Error('Credential store verification failed.');
+      } finally { entry.deletePassword(); }
+      return this.preferred = 'keychain';
+    } catch {
+      if (preference === 'keychain') throw new Error('The OS credential store is unavailable. Unlock it before running Consensus.');
+      return this.preferred = 'sqlite';
+    }
+  }
+  identity(): Enrollment | undefined {
+    const stored = this.get<StoredEnrollment>('identity');
+    if (!stored) return;
+    const { keychain, storage, token, ...details } = stored;
+    if (keychain) {
+      let password: string | null;
+      try { password = secretEntry(keychain).getPassword(); }
+      catch { throw new Error('The OS credential store is unavailable. Unlock it and retry.'); }
+      if (!password) throw new Error('The device credential is missing. Recover the owner or enroll a fresh clone.');
+      return { ...details, token: password };
+    }
+    if (!token) throw new Error('The local enrollment has no device credential.');
+    if (!storage || setting('CREDENTIAL_STORE') === 'keychain') {
+      const enrollment = { ...details, token };
+      return this.saveIdentity(enrollment, token) ? enrollment : this.identity();
+    }
+    return { ...details, token };
+  }
+  saveIdentity(enrollment: Enrollment, legacyToken?: string) {
+    const method = this.prepareCredentialStorage();
+    let oldReference: string | undefined;
+    let newReference: string | undefined;
+    let saved = false;
+    try {
+      this.transaction(() => {
+        const old = this.get<StoredEnrollment>('identity');
+        if (legacyToken && (old?.token !== legacyToken || old.keychain)) return;
+        if (method === 'keychain') {
+          const { token, ...details } = enrollment;
+          newReference = randomUUID();
+          secretEntry(newReference).setPassword(token);
+          this.set('identity', { ...details, keychain: newReference });
+        } else {
+          this.set('identity', { ...enrollment, storage: 'sqlite' });
+        }
+        oldReference = old?.keychain;
+        this.db.prepare('DELETE FROM kv WHERE key=?').run('agentToken');
+        saved = true;
+      });
+    } catch (error) {
+      if (newReference) this.deleteSecret(newReference);
+      throw error;
+    }
+    if (oldReference) this.deleteSecret(oldReference);
+    if (legacyToken && newReference) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    return saved;
+  }
+  private deleteSecret(reference: string) {
+    try { secretEntry(reference).deletePassword(); }
+    catch { /* A superseded credential must not prevent opening the replacement. */ }
+  }
   focus() { return this.get<string[]>('focus') ?? []; }
   private transaction<T>(fn: () => T) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -56,6 +141,7 @@ export class Local {
   pending() { return this.db.prepare('SELECT key,body,failure FROM outbox ORDER BY rowid').all() as unknown as Pending[]; }
   done(key: string) { this.db.prepare('DELETE FROM outbox WHERE key=?').run(key); }
   fail(key: string, reason: string) { this.db.prepare('UPDATE outbox SET failure=? WHERE key=?').run(reason, key); }
+  retry(key: string) { this.db.prepare('UPDATE outbox SET failure=NULL WHERE key=?').run(key); }
   cache(key: string, data: unknown, generation = this.get<number>('generation') ?? 0) {
     this.db.prepare('INSERT INTO cache VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,at=excluded.at,generation=excluded.generation')
       .run(key, JSON.stringify(data), new Date().toISOString(), generation);

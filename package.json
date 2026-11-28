@@ -1,11 +1,11 @@
 {
   "name": "consensus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Project context synchronization for coding agents",
   "type": "module",
   "engines": { "node": ">=22.11" },
   "bin": { "consensus": "bin/consensus.cjs" },
-  "files": ["bin", "dist", "README.md", "BENCHMARK.md"],
+  "files": ["bin", "dist", "README.md", "BENCHMARK.md", "docs", "deploy", "compose.production.yaml", ".env.production.example", "scripts/database.mjs", "scripts/verify-deployment.mjs"],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && vite build",
     "check": "tsc --noEmit",
@@ -42,5 +42,8 @@
     "js-tiktoken": "^1.0.21",
     "typescript": "^5.9.3",
     "vite": "^6.4.0"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "^2.1.2"
   }
 }

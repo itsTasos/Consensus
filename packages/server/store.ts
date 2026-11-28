@@ -14,9 +14,11 @@ const blob = (value: unknown) => JSON.stringify(value);
 const first = async <T>(db: Queryable, sql: string, params: unknown[] = []) => (await db.rows<T>(sql, params))[0];
 const mismatch = () => new MeshError(409, 'repository_mismatch', 'This invitation belongs to a different Git repository.');
 const deny = () => new MeshError(403, 'forbidden', 'Your credential cannot perform this operation.');
+const invalidRecovery = () => new MeshError(401, 'recovery_unavailable', 'This recovery code is invalid or has already been used.');
 export const developerId = (member: string) => 'developer:' + member;
 export const agentId = (member: string, agent: Agent) => 'agent:' + member + ':' + agent;
 export const fileId = (member: string, path: string) => 'file:' + hash(path).slice(0, 24) + ':' + member;
+export const workspaceCapacity = 10000;
 export function requireOwner(auth: Identity) {
   if (auth.role !== 'owner' || auth.scope === 'agent') throw deny();
 }
@@ -40,12 +42,65 @@ export class Store {
     return identity;
   }
 
+  private async issueDevice(tx: Queryable, workspace: string, member: string, name: string, role: Role): Promise<Credential> {
+    const token = randomToken();
+    await tx.rows("INSERT INTO credentials(digest,member,scope,expires) VALUES($1,$2,'device',now()+interval '90 days')", [hash(token), member]);
+    return { token, workspace, member, name, role };
+  }
+
   private async addMember(tx: Queryable, workspace: string, profile: Profile, role: Role): Promise<Credential> {
     const member = randomUUID();
-    const token = randomToken();
     await tx.rows('INSERT INTO members(id,workspace,name,role,agent) VALUES($1,$2,$3,$4,$5)', [member, workspace, profile.name, role, profile.agent]);
-    await tx.rows("INSERT INTO credentials(digest,member,scope,expires) VALUES($1,$2,'device',now()+interval '90 days')", [hash(token), member]);
-    return { token, workspace, member, name: profile.name, role };
+    return this.issueDevice(tx, workspace, member, profile.name, role);
+  }
+
+  private async audit(tx: Queryable, workspace: string, actor: string, action: string, target?: string) {
+    await tx.rows('INSERT INTO access_audit(workspace,actor,action,target) VALUES($1,$2,$3,$4)', [workspace, actor, action, target ?? null]);
+  }
+
+  async accessAudit(auth: Identity) {
+    requireOwner(auth);
+    return this.db.rows('SELECT actor,action,target,at FROM access_audit WHERE workspace=$1 ORDER BY id DESC LIMIT 100', [auth.workspace]);
+  }
+
+  // Serialize credential issuance with recovery and member revocation.
+  private async validateDevice(tx: Queryable, auth: Identity, token: string) {
+    if (auth.scope !== 'device') throw deny();
+    const member = await first<Member>(tx, 'SELECT id FROM members WHERE id=$1 AND revoked IS NULL FOR UPDATE', [auth.id]);
+    if (!member || !await first(tx, "SELECT 1 FROM credentials WHERE digest=$1 AND member=$2 AND scope='device' AND expires>now()", [hash(token), auth.id])) {
+      throw new MeshError(401, 'bad_credential', 'This credential expired or was revoked.');
+    }
+  }
+
+  async issueRecovery(auth: Identity, deviceToken: string) {
+    requireOwner(auth);
+    const code = randomToken();
+    await this.db.transaction(async tx => {
+      await this.validateDevice(tx, auth, deviceToken);
+      await tx.rows(`INSERT INTO owner_recovery(workspace,member,digest) VALUES($1,$2,$3)
+        ON CONFLICT(workspace) DO UPDATE SET member=excluded.member,digest=excluded.digest`, [auth.workspace, auth.id, hash(code)]);
+      await this.audit(tx, auth.workspace, auth.id, 'owner_recovery_issued');
+    });
+    return { code };
+  }
+
+  async recoverOwner(workspace: string, code: string, repository: string, agent: Agent) {
+    return this.db.transaction(async tx => {
+      const digest = hash(code);
+      const match = await first<{ member: string; repository: string }>(tx, `SELECT r.member,w.repository FROM owner_recovery r
+        JOIN workspaces w ON w.id=r.workspace WHERE r.workspace=$1 AND r.digest=$2`, [workspace, digest]);
+      if (!match) throw invalidRecovery();
+      if (match.repository !== repository) throw mismatch();
+      const member = await first<Member>(tx, "SELECT id,name,role FROM members WHERE id=$1 AND workspace=$2 AND role='owner' AND revoked IS NULL FOR UPDATE", [match.member, workspace]);
+      if (!member) throw invalidRecovery();
+      const used = await tx.rows('DELETE FROM owner_recovery WHERE workspace=$1 AND digest=$2 RETURNING member', [workspace, digest]);
+      if (!used.length) throw invalidRecovery();
+      await tx.rows('DELETE FROM credentials WHERE member=$1', [member.id]);
+      await tx.rows('UPDATE members SET agent=$1,last_seen=now() WHERE id=$2', [agent, member.id]);
+      const credentials = await this.issueDevice(tx, workspace, member.id, member.name, member.role);
+      await this.audit(tx, workspace, member.id, 'owner_recovered');
+      return credentials;
+    });
   }
 
   async createWorkspace(name: string, profile: Profile, supplied?: string) {
@@ -53,7 +108,9 @@ export class Store {
     const result = await this.db.transaction(async tx => {
       const workspace = randomUUID();
       await tx.rows('INSERT INTO workspaces(id,name,repository) VALUES($1,$2,$3)', [workspace, name, profile.repository]);
-      return this.addMember(tx, workspace, profile, 'owner');
+      const owner = await this.addMember(tx, workspace, profile, 'owner');
+      await this.audit(tx, workspace, owner.member, 'workspace_created');
+      return owner;
     });
     return result;
   }
@@ -62,8 +119,11 @@ export class Store {
     requireOwner(auth);
     const code = randomToken();
     const handle = randomUUID();
-    await this.db.rows("INSERT INTO invites(digest,workspace,handle,role,expires,remaining) VALUES($1,$2,$3,$4,now()+$5*interval '1 hour',$6)",
-      [hash(code), auth.workspace, handle, role, hours, uses]);
+    await this.db.transaction(async tx => {
+      await tx.rows("INSERT INTO invites(digest,workspace,handle,role,expires,remaining) VALUES($1,$2,$3,$4,now()+$5*interval '1 hour',$6)",
+        [hash(code), auth.workspace, handle, role, hours, uses]);
+      await this.audit(tx, auth.workspace, auth.id, 'invitation_created', handle);
+    });
     return { code, handle, role, hours, uses };
   }
 
@@ -74,8 +134,11 @@ export class Store {
 
   async revokeInvite(auth: Identity, handle: string) {
     requireOwner(auth);
-    const found = await this.db.rows('UPDATE invites SET revoked=true WHERE workspace=$1 AND handle=$2 RETURNING handle', [auth.workspace, handle]);
-    if (!found.length) throw new MeshError(404, 'invite_missing', 'Invitation not found.');
+    await this.db.transaction(async tx => {
+      const found = await tx.rows('UPDATE invites SET revoked=true WHERE workspace=$1 AND handle=$2 RETURNING handle', [auth.workspace, handle]);
+      if (!found.length) throw new MeshError(404, 'invite_missing', 'Invitation not found.');
+      await this.audit(tx, auth.workspace, auth.id, 'invitation_revoked', handle);
+    });
     return { revoked: true };
   }
 
@@ -86,6 +149,7 @@ export class Store {
       const found = await tx.rows('UPDATE members SET revoked=now() WHERE workspace=$1 AND id=$2 RETURNING id', [auth.workspace, member]);
       if (!found.length) throw new MeshError(404, 'member_missing', 'Member not found.');
       await tx.rows('DELETE FROM credentials WHERE member=$1', [member]);
+      await this.audit(tx, auth.workspace, auth.id, 'device_revoked', member);
     });
     return { revoked: true };
   }
@@ -98,22 +162,29 @@ export class Store {
       if (!invite) throw new MeshError(404, 'invite_unavailable', 'Invitation expired, was revoked, or has no uses left.');
       if (invite.repository !== profile.repository) throw mismatch();
       await tx.rows('UPDATE invites SET remaining=remaining-1 WHERE digest=$1', [hash(code)]);
-      return this.addMember(tx, invite.workspace, profile, invite.role);
+      const member = await this.addMember(tx, invite.workspace, profile, invite.role);
+      await this.audit(tx, invite.workspace, member.member, 'device_joined');
+      return member;
     });
   }
 
-  async session(auth: Identity, scope: 'dashboard' | 'agent') {
-    if (auth.scope !== 'device') throw deny();
+  async session(auth: Identity, deviceToken: string, scope: 'dashboard' | 'agent') {
     const token = randomToken();
     const hours = scope === 'dashboard' ? 8 : 24;
-    await this.db.rows("INSERT INTO credentials(digest,member,scope,expires) VALUES($1,$2,$3,now()+$4*interval '1 hour')",
-      [hash(token), auth.id, scope, hours]);
+    await this.db.transaction(async tx => {
+      await this.validateDevice(tx, auth, deviceToken);
+      await tx.rows("INSERT INTO credentials(digest,member,scope,expires) VALUES($1,$2,$3,now()+$4*interval '1 hour')",
+        [hash(token), auth.id, scope, hours]);
+    });
     return { token, expiresIn: hours * 3600 };
   }
 
   async rename(auth: Identity, name: string) {
     requireOwner(auth);
-    await this.db.rows('UPDATE workspaces SET name=$1 WHERE id=$2', [name, auth.workspace]);
+    await this.db.transaction(async tx => {
+      await tx.rows('UPDATE workspaces SET name=$1 WHERE id=$2', [name, auth.workspace]);
+      await this.audit(tx, auth.workspace, auth.id, 'workspace_renamed');
+    });
     return { name };
   }
 
@@ -135,6 +206,10 @@ export class Store {
       'SELECT record FROM entities WHERE workspace=$1 ORDER BY id' :
       'SELECT DISTINCT ON(id) record FROM versions WHERE workspace=$1 AND rev<=$2 ORDER BY id,rev DESC',
     at === undefined ? [workspace] : [workspace, at])).map(row => row.record).sort((a, b) => order(a.id, b.id));
+  }
+
+  async entityCount(workspace: string) {
+    return (await first<{ count: number }>(this.db, 'SELECT count(*)::int count FROM entities WHERE workspace=$1', [workspace]))!.count;
   }
 
   async history(workspace: string, id: string, before: number, limit: number) {
@@ -173,6 +248,12 @@ export class Store {
       `SELECT count(*)::int requests,coalesce(sum(budget_units),0)::float8 units,coalesce(sum(full_units),0)::float8 full,
        coalesce(avg(latency_ms),0)::float8 "meanMs",coalesce(sum(omitted),0)::int omissions
        FROM (SELECT * FROM usage_metrics WHERE workspace=$1 AND at>now()-interval '7 days' ORDER BY at DESC LIMIT 1000) samples`, [workspace]);
+  }
+
+  async pruneExpired() {
+    await this.db.rows("DELETE FROM credentials WHERE expires<now()-interval '1 day'");
+    await this.db.rows("DELETE FROM invites WHERE expires<now()-interval '30 days'");
+    await this.db.rows("DELETE FROM usage_metrics WHERE at<now()-interval '7 days'");
   }
 
   async mutate(auth: Identity, input: Mutation) {
@@ -252,7 +333,7 @@ export class Store {
           { ...base, id: agent, kind: 'agent', state: 'implemented', source: 'system', title: current.agent, agent: current.agent },
         );
       }
-      if (before.length + changes.filter(entity => !graph.has(entity.id)).length > 10000) {
+      if (before.length + changes.filter(entity => !graph.has(entity.id)).length > workspaceCapacity) {
         throw new MeshError(422, 'workspace_capacity', 'This workspace reached the 10,000-entity limit.');
       }
       for (const entity of changes) graph.set(entity.id, entity);
