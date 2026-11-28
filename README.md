@@ -105,5 +105,3 @@ The integration suite exercises Git, MCP, permissions, revisions, offline replay
 | `packages/core` | Context ranking, temporal graph, and conflict rules |
 | `packages/server` | API, WebSocket replay, workspace access, and PostgreSQL |
 | `packages/dashboard` | React workspace overview, knowledge graph, and task history |
-
-Existing ContextMesh enrollments, invitations, and data remain compatible. Upgrade the server before the clients and follow the [upgrade steps](docs/operations.md#upgrades-and-rollback).
